@@ -38,6 +38,6 @@
 
 ## 验证范围
 
-已验证：真实 DSH 窗口的 better-sidebar 原生 Tab；host 自动捕获、首次/压缩后回灌、隔离工具、账号外零云端调用；Node 回归 3/3。新机器的公开安装器未在第二台物理机验证，不能把该流程说成已实测。
+已验证：真实 DSH 窗口的 better-sidebar 原生 Tab；host 自动捕获、首次/压缩后回灌、隔离工具、账号外零云端调用；Node 回归 3/3。公开安装器已在隔离全新目录完整实跑通过（含宿主安装、固定版本本地依赖、模型下载与离线预热、自动启动），但未在第二台物理机验证，不能把该流程说成第二台机器实测。另用 DSH 自带 CLI 在隔离 `DSH_HOME` 执行 `dsh plugin --profile desktop add github:666lao-si-ji/dsh-requirement-memory`，实际从 GitHub 安装 `0.2.0` 成功；仅用 CLI 添加插件还需另行启用并配置 better-sidebar 宿主与本地引擎。
 
 MIT，见 [LICENSE](LICENSE)。
