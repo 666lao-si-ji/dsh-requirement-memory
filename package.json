@@ -1,0 +1,52 @@
+{
+  "name": "dsh-requirement-memory",
+  "version": "0.2.0",
+  "description": "DSH 要求记忆：逐字捕获用户原话，压缩后自动回灌；本地 BGE+BM25 原文检索；作为 better-sidebar 原生侧栏页。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "engine/context_vault.py",
+    "engine/requirements.txt"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.4",
+    "node": ">=24"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "dsh-better-sidebar": ">=0.35.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/666lao-si-ji/dsh-requirement-memory.git"
+  }
+}

@@ -1,0 +1,3 @@
+- insert:
+    - id: requirement-memory
+      name: dsh-requirement-memory
