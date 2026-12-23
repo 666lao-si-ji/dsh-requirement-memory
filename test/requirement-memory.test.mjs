@@ -90,6 +90,32 @@ test('host captures only genuine user text, injects once on takeover and again a
   assert.ok(lines.every((x) => x.origin === 'event'));
 });
 
+test('fresh first message is not duplicated; real compaction and multi-requirement takeover still recover', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-reqmem-lean-'));
+  const host = fakeHost(root);
+  const sid = 'session-lean-fresh';
+  const session = { id: sid, header: { cwd: root, title: '新会话' } };
+  const emit = (seq, text) => { for (const fn of host.handlers.get('session/event')) fn(session, { seq, time: seq * 1000, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } } }); };
+  emit(1, '唯一首条要求：不要重复注入已经可见的原话。');
+  const pre = host.handlers.get('agent/pre-step')[0];
+  const next = async () => ({ kind: 'enter', messages: [] });
+  const first = await pre({ agent: { session }, step: 1, turn: 1 }, next);
+  assert.equal(first.messages.length, 0, 'a single first message is already in context; no duplicate user turn');
+  const second = await pre({ agent: { session }, step: 2, turn: 1 }, next);
+  assert.equal(second.messages.length, 0, 'takeover stays acknowledged on later ordinary steps');
+  for (const fn of host.handlers.get('session/event')) fn(session, { seq: 9, time: 9000, type: 'compaction/summary', data: {} });
+  const recovered = await pre({ agent: { session }, step: 3, turn: 1 }, next);
+  assert.equal(recovered.messages.length, 1, 'real compaction still restores the original words');
+  assert.ok(recovered.messages[0].content[0].text.includes('唯一首条要求：不要重复注入已经可见的原话。'));
+  assert.equal((await pre({ agent: { session }, step: 4, turn: 1 }, next)).messages.length, 0);
+  // After a process restart, a conversation with several captured requirements still gets one safety checklist.
+  emit(20, '第二条要求：回答必须给出原始事件编号。');
+  const restarted = fakeHost(root);
+  const takeover = await restarted.handlers.get('agent/pre-step')[0]({ agent: { session }, step: 1, turn: 1 }, next);
+  assert.equal(takeover.messages.length, 1);
+  assert.ok(takeover.messages[0].content[0].text.includes('第二条要求：回答必须给出原始事件编号。'));
+});
+
 test('native client contributes one real better-sidebar tab and no footer/overlay fallbacks', () => {
   const clientPath = resolve(import.meta.dirname, '..', 'client.js');
   let definition;

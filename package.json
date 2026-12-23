@@ -1,7 +1,7 @@
 {
   "name": "dsh-requirement-memory",
-  "version": "0.2.0",
-  "description": "DSH 要求记忆：逐字捕获用户原话，压缩后自动回灌；本地 BGE+BM25 原文检索；作为 better-sidebar 原生侧栏页。",
+  "version": "0.3.0",
+  "description": "DSH 要求记忆：压缩后自动回灌原始要求；原生 compact 本地跨会话回忆；better-sidebar 原生页。",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
