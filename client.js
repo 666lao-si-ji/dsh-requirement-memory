@@ -235,14 +235,22 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'rm-foot' }, '分界线：控制台这个面板不经过主模型，点搜索只花本机 CPU。主代理调用 requirement_search / requirement_list 时，工具结果会进入它的上下文并正常计 token；它拿到的同样是你当时的原文，而不是再次通读旧对话。')))))
     }
     function RequirementsTab({ store }) {
-      return h('div', { className: 'rm-tabsurface', style: { width: '100%', height: '100%', minHeight: '540px' } }, h(Panel, { store, refresh: 0, embedded: true }))
+      return h('div', { className: 'rm-tabsurface' }, h(Panel, { store, refresh: 0, embedded: true }))
     }
     return {
       inject: ['betterSidebar'],
       apply(ctx) {
         const style = document.createElement('style')
         style.dataset.plugin = NS
-        style.textContent = CSS + '\n.rm-tabsurface .rm-overlay { position:static; inset:auto; padding:8px; background:transparent; backdrop-filter:none; display:block; overflow:visible; } .rm-tabsurface .rm-dialog { width:100%; max-height:none; border-radius:14px; box-shadow:none; } .rm-tabsurface .rm-close { display:none; } .rm-tabsurface .rm-body { overflow:visible; }'
+        style.textContent = CSS + '\n' + [
+          // Embedded in Better Sidebar: paneContent clips overflow, so every flex item must be allowed to shrink. Only .rm-body scrolls.
+          '.rm-tabsurface { flex:1 1 0%; align-self:stretch; width:100%; min-width:0; min-height:0; display:flex; flex-direction:column; overflow:hidden; }',
+          '.rm-tabsurface .rm-overlay { position:static; inset:auto; flex:1 1 0%; min-width:0; min-height:0; width:100%; padding:8px; box-sizing:border-box; background:transparent; backdrop-filter:none; display:flex; flex-direction:column; align-items:stretch; justify-content:flex-start; overflow:hidden; }',
+          '.rm-tabsurface .rm-dialog { flex:1 1 0%; width:100%; height:auto; max-height:100%; min-height:0; border-radius:14px; box-shadow:none; overflow:hidden; }',
+          '.rm-tabsurface .rm-head { flex:none; }',
+          '.rm-tabsurface .rm-close { display:none; }',
+          '.rm-tabsurface .rm-body { flex:1 1 0%; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; scrollbar-gutter:stable; }',
+        ].join('\n')
         document.head.appendChild(style)
         ctx.effect(() => () => style.remove(), 'dsh-requirement-memory: styles')
         const tabStore = createStore({ open: true, refresh: 0, trigger: null })

@@ -1,7 +1,7 @@
 {
   "name": "dsh-requirement-memory",
-  "version": "0.3.0",
-  "description": "DSH 要求记忆：压缩后自动回灌原始要求；原生 compact 本地跨会话回忆；better-sidebar 原生页。",
+  "version": "0.1.1",
+  "description": "DSH 原生要求记忆：逐字捕获用户明确要求，压缩后自动回灌，本地 BGE+BM25 工具检索；v0.1.1 修复侧栏面板内滚动。",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
@@ -17,10 +17,7 @@
     "client.js",
     "cordis.patch.yml",
     "icon.svg",
-    "README.md",
-    "LICENSE",
-    "engine/context_vault.py",
-    "engine/requirements.txt"
+    "README.md"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs"
@@ -41,12 +38,5 @@
         "@deepseek-ai/dsh-client-ui-layout"
       ]
     }
-  },
-  "peerDependencies": {
-    "dsh-better-sidebar": ">=0.35.0"
-  },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/666lao-si-ji/dsh-requirement-memory.git"
   }
 }

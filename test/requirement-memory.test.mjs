@@ -119,7 +119,8 @@ test('fresh first message is not duplicated; real compaction and multi-requireme
 test('native client contributes one real better-sidebar tab and no footer/overlay fallbacks', () => {
   const clientPath = resolve(import.meta.dirname, '..', 'client.js');
   let definition;
-  const sandbox = { window: { __ModuleLoader__: { load(d) { definition = d; } } }, document: { createElement: () => ({ dataset: {}, remove() {}, textContent: '' }), head: { appendChild() {} } } };
+  const created = [];
+  const sandbox = { window: { __ModuleLoader__: { load(d) { definition = d; } } }, document: { createElement: () => { const el = { dataset: {}, remove() {}, textContent: '' }; created.push(el); return el; }, head: { appendChild() {} } } };
   vm.runInNewContext(readFileSync(clientPath, 'utf8'), sandbox, { filename: clientPath });
   assert.equal(definition.id, 'dsh-requirement-memory');
   const fakeReact = { createElement(type, props, ...children) { return { type, props, children }; }, useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot(); } };
@@ -138,7 +139,14 @@ test('native client contributes one real better-sidebar tab and no footer/overla
   assert.equal(typeof tab.component, 'function');
   const tree = tab.component({});
   assert.equal(typeof tree.type, 'function');
+  const surface = tree.type(tree.props);
+  assert.equal(surface.props.className, 'rm-tabsurface', 'embedded component uses a shrinkable flex class, not an inline fixed minimum height');
+  assert.equal(surface.props.style, undefined);
   assert.equal(effects.length, 2, 'style and tab registration receive lifecycle disposers');
+  const css = created[0].textContent;
+  assert.match(css, /\.rm-tabsurface \{[^}]*flex:1 1 0%;[^}]*min-height:0;[^}]*overflow:hidden;/);
+  assert.match(css, /\.rm-tabsurface \.rm-body \{[^}]*flex:1 1 0%;[^}]*min-height:0;[^}]*overflow-y:auto/);
+  assert.ok(!css.includes('.rm-tabsurface .rm-body { overflow:visible'));
   const source = readFileSync(clientPath, 'utf8');
   assert.ok(!source.includes('registerTab({ id: \'lean-workbench:workbench\''));
   assert.ok(source.includes("fetch(url, { credentials: 'same-origin'"));
