@@ -1,11 +1,18 @@
-# dsh-requirement-memory v0.1.1
+# dsh-requirement-memory v0.4.0
 
-给主代理和用户用的 DSH 原生要求记忆插件。全部在本机运行；不调用云端模型。
+给主代理和用户用的 DSH 原生要求记忆插件。全部在本机运行；不调用云端模型。面向 DeepSeek Harness Desktop `0.4.0-rc.2`（Electron 44.11.5 / Node 24.22.3）与 `dsh-better-sidebar 0.37.0`；`engines.dsh` 声明为 `>=0.4.0-rc.2 <0.5.0`，Node 要求 `>=24.22.3`。
 
 - **自动捕获**：只记录真实用户原话（`source.kind === 'user'`），逐字不改写。
 - **压缩恢复**：首次接管或观察到压缩后，把本会话原始要求作为检查点附到下一步；普通步骤不重复注入，省 token。最新要求优先。
 - **主代理工具**：`requirement_search` 本地 BGE+BM25 检索原文，`requirement_list` 返回完整权威清单。
 - **原生 UI**：通过 Better Sidebar 注册“要求记忆”标签页，显示捕获条数、会话数、本地索引、自动恢复记录；可本地检索、同步索引并逐条查看原始要求，无云端成本。
+
+## v0.4.0：DSH 0.4 适配与发布修正
+
+- 清单明确声明只支持 DSH 0.4.x 与 better-sidebar 0.37+，避免旧宿主静默加载不兼容版本。
+- 修复发布清单遗漏 `LICENSE`、`engine/context_vault.py`、`engine/requirements.txt` 和仓库元数据的问题；安装包现在包含本地混合检索所需的引擎与依赖文件。
+- 运行时 `overview.version` 与包版本统一为 `0.4.0`，不再返回过期的 `0.1.0`。
+- 保留 v0.3.0 的跨会话紧凑召回：新会话只注入一次，压缩后再恢复，不重复灌入全部历史。
 
 ## v0.1.1：修复侧栏不能向下滚动
 
@@ -19,6 +26,6 @@
 node --test test/requirement-memory.test.mjs
 ```
 
-当前4项通过，其中 UI 回归断言嵌入组件没有内联固定高度，根容器可收缩并隐藏溢出，rm-body 自身设置 overflow-y:auto。
+当前回归覆盖 UI 滚动、原文捕获/压缩回灌、原生侧栏注册，以及清单版本、宿主范围和打包必需文件；实际结果以 `node --test test/*.test.mjs` 输出为准。
 
 运行数据（如本机原始要求账本、索引）只在工作区 workbench/data，不包含在公开包中；不要把私人原话发布到仓库或市场。

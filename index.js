@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 export const name = 'dsh-requirement-memory';
+export const version = '0.4.0';
 export const inject = ['tools'];
 
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url));
@@ -341,7 +342,7 @@ export function apply(ctx, rawConfig = {}) {
       let engine;
       try { engine = await runEngine(['status', '--json'], { timeoutMs: 15000 }); } catch (err) { engine = { ready: false, error: String(err?.message ?? err) }; }
       const st = stateOf('__summary__');
-      return { ok: true, plugin: name, version: '0.1.0', localOnly: true, captured: all.length, requirements: all.sort((a, b) => b.time - a.time), sessions: sessions.sort((a, b) => b.count - a.count), engine, injectionCount: injections.length, injections: injections.slice(-6), states: [...state.entries()].filter(([id]) => id !== '__summary__').map(([sessionId, s]) => ({ sessionId, ...s })), warnings };
+      return { ok: true, plugin: name, version, localOnly: true, captured: all.length, requirements: all.sort((a, b) => b.time - a.time), sessions: sessions.sort((a, b) => b.count - a.count), engine, injectionCount: injections.length, injections: injections.slice(-6), states: [...state.entries()].filter(([id]) => id !== '__summary__').map(([sessionId, s]) => ({ sessionId, ...s })), warnings };
     };
     const routes = [];
     routes.push(hctx.webServer.register({ kind: 'exact', path: OVERVIEW_PATH, auth: 'required', handler: async (request, response, peer) => {
