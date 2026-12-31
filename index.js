@@ -9,16 +9,18 @@
  * 4. requirement_search 默认检索全部已保存会话（scope:'session' 可限定当前会话），返回紧凑原文；
  *    通过 DSH owner-only HTTP 路由给原生侧栏 UI 提供只读账本/同步/检索。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 export const name = 'dsh-requirement-memory';
-export const version = '0.4.0';
+export const version = '0.4.1';
+/** Last configuration applied by the host, shared with the purge integration hook in this process. */
+let lastAppliedConfig = null;
 export const inject = ['tools'];
 
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url));
@@ -35,6 +37,8 @@ const DEFAULTS = {
 const OVERVIEW_PATH = '/dsh-requirement-memory/overview';
 const SEARCH_PATH = '/dsh-requirement-memory/search';
 const SYNC_PATH = '/dsh-requirement-memory/sync';
+const RECOVERY_FILE_NAME = 'recovery-state.json';
+const INSTANCE_REGISTRY_KEY = Symbol.for('dsh-requirement-memory.cleanup.v1');
 
 function cfgWith(config) {
   const c = { ...DEFAULTS, ...(config ?? {}) };
@@ -43,8 +47,288 @@ function cfgWith(config) {
   c.depsDir = c.depsDir || process.env.WB_VAULT_DEPS || join(c.workspaceRoot, 'runtime', 'deps');
   c.dbPath = c.dbPath || join(c.workspaceRoot, 'data', 'vault', 'context-vault.sqlite3');
   c.modelsDir = c.modelsDir || process.env.WB_VAULT_MODELS || (existsSync(join(c.workspaceRoot, '.tools', 'vault-models')) ? join(c.workspaceRoot, '.tools', 'vault-models') : join(c.workspaceRoot, 'runtime', 'models'));
-  c.pythonPath = c.pythonPath || process.env.WB_VAULT_PYTHON || 'python';
+  c.pythonPath = c.pythonPath || process.env.WB_VAULT_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
   return c;
+}
+
+function instanceRegistry() {
+  let registry = globalThis[INSTANCE_REGISTRY_KEY];
+  if (!(registry instanceof Set)) {
+    registry = new Set();
+    try {
+      Object.defineProperty(globalThis, INSTANCE_REGISTRY_KEY, { value: registry, configurable: false, enumerable: false, writable: false });
+    } catch {
+      globalThis[INSTANCE_REGISTRY_KEY] = registry;
+    }
+  }
+  return registry;
+}
+
+function writeTextAtomicSync(filePath, text) {
+  const directory = dirname(filePath);
+  mkdirSync(directory, { recursive: true });
+  const temporary = join(directory, `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
+  let fd;
+  try {
+    fd = openSync(temporary, 'wx', 0o600);
+    writeFileSync(fd, text, 'utf8');
+    try { fsyncSync(fd); } catch {}
+    closeSync(fd);
+    fd = undefined;
+    renameSync(temporary, filePath);
+  } catch (err) {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+    try { rmSync(temporary, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+function quarantineCorruptLines(ledgerDir, rawLines) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupPath = join(ledgerDir, `requirements.corrupt-${stamp}-${randomUUID().slice(0, 8)}.jsonl`);
+  writeFileSync(backupPath, rawLines.join('\n') + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  return backupPath;
+}
+
+function isLedgerRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && typeof value.sessionId === 'string' && value.sessionId.length > 0
+    && typeof value.text === 'string' && value.text.trim().length > 0
+    && Number.isFinite(Number(value.seq));
+}
+
+function inspectLedgerFile(ledgerPath) {
+  const raw = readFileSync(ledgerPath, 'utf8');
+  const endedWithNewline = raw.length === 0 || raw.endsWith('\n');
+  const records = [];
+  const corrupt = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let parsed;
+    try { parsed = JSON.parse(line); } catch { corrupt.push(line); continue; }
+    if (!isLedgerRecord(parsed)) { corrupt.push(line); continue; }
+    records.push({ line, record: parsed });
+  }
+  return { endedWithNewline, records, corrupt };
+}
+
+function appendLedgerLine(ledgerPath, line) {
+  const payload = line.endsWith('\n') ? line : line + '\n';
+  if (existsSync(ledgerPath)) {
+    const info = statSync(ledgerPath);
+    if (info.size > 0) {
+      const fd = openSync(ledgerPath, 'r');
+      let last = 0;
+      try {
+        const buf = Buffer.alloc(1);
+        const count = readSync(fd, buf, 0, 1, info.size - 1);
+        last = count === 1 ? buf[0] : 0;
+      } finally {
+        closeSync(fd);
+      }
+      // A truncated/corrupted tail may lack its newline. Never glue a new record onto it.
+      if (last !== 0x0a) appendFileSync(ledgerPath, '\n', 'utf8');
+    }
+  }
+  appendFileSync(ledgerPath, payload, 'utf8');
+}
+
+function cleanupLedgerForSessions(ledgerDir, idSet) {
+  const ledgerPath = join(ledgerDir, 'requirements.jsonl');
+  if (!existsSync(ledgerPath)) return { existed: false, removed: 0, kept: 0, corrupt: 0, backup: null, rewritten: false };
+  const info = inspectLedgerFile(ledgerPath);
+  const kept = [];
+  let removed = 0;
+  for (const entry of info.records) {
+    if (idSet.has(entry.record.sessionId)) removed += 1;
+    else kept.push(entry.line);
+  }
+  const backup = info.corrupt.length > 0 ? quarantineCorruptLines(ledgerDir, info.corrupt) : null;
+  const needRewrite = removed > 0 || info.corrupt.length > 0 || (!info.endedWithNewline && kept.length > 0);
+  if (needRewrite) writeTextAtomicSync(ledgerPath, kept.length > 0 ? kept.join('\n') + '\n' : '');
+  return { existed: true, removed, kept: kept.length, corrupt: info.corrupt.length, backup, rewritten: needRewrite };
+}
+
+function recoveryStatePath(ledgerDir) {
+  return join(ledgerDir, RECOVERY_FILE_NAME);
+}
+
+function loadRecoveryStateFile(ledgerDir, warnings = []) {
+  const file = recoveryStatePath(ledgerDir);
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (!parsed || parsed.version !== 1 || parsed.sessions === null || typeof parsed.sessions !== 'object' || Array.isArray(parsed.sessions)) {
+      throw new Error('invalid recovery state');
+    }
+    const out = {};
+    for (const [sid, saved] of Object.entries(parsed.sessions)) {
+      if (typeof sid !== 'string' || sid.length === 0 || saved === null || typeof saved !== 'object') continue;
+      if (saved.pendingCompaction === true) {
+        out[sid] = { pendingCompaction: true, lastCompactionType: typeof saved.lastCompactionType === 'string' ? saved.lastCompactionType : '' };
+      }
+    }
+    return out;
+  } catch (err) {
+    warnings.push('recovery-state-read: ' + String(err?.message ?? err));
+    return {};
+  }
+}
+
+function saveRecoveryStateFile(ledgerDir, stateMap) {
+  const file = recoveryStatePath(ledgerDir);
+  const sessions = {};
+  for (const [sid, saved] of stateMap) {
+    if (!saved || saved.pendingCompaction !== true) continue;
+    sessions[sid] = { pendingCompaction: true, lastCompactionType: typeof saved.lastCompactionType === 'string' ? saved.lastCompactionType : '' };
+  }
+  if (Object.keys(sessions).length === 0) {
+    rmSync(file, { force: true });
+    return;
+  }
+  writeTextAtomicSync(file, JSON.stringify({ version: 1, updatedAt: Date.now(), sessions }) + '\n');
+}
+
+function removeRecoveryStateForSessions(ledgerDir, idSet) {
+  const file = recoveryStatePath(ledgerDir);
+  if (!existsSync(file)) return { existed: false, removed: 0, rewritten: false };
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (err) {
+    throw new Error('recovery state is unreadable: ' + String(err?.message ?? err));
+  }
+  if (!parsed || parsed.version !== 1 || parsed.sessions === null || typeof parsed.sessions !== 'object' || Array.isArray(parsed.sessions)) {
+    throw new Error('recovery state is invalid');
+  }
+  let removed = 0;
+  const kept = {};
+  for (const [sid, saved] of Object.entries(parsed.sessions)) {
+    if (idSet.has(sid)) { removed += 1; continue; }
+    kept[sid] = saved;
+  }
+  if (Object.keys(kept).length === 0) rmSync(file, { force: true });
+  else if (removed > 0) writeTextAtomicSync(file, JSON.stringify({ version: 1, updatedAt: Date.now(), sessions: kept }) + '\n');
+  return { existed: true, removed, rewritten: removed > 0 };
+}
+
+function normalizeSessionIds(sessionIds) {
+  const list = typeof sessionIds === 'string' ? [sessionIds] : sessionIds;
+  if (!Array.isArray(list)) throw new TypeError('forgetSessions: sessionIds must be an array of non-empty strings');
+  const ids = [];
+  for (const raw of list) {
+    if (typeof raw !== 'string' || raw.length === 0 || raw !== raw.trim()) {
+      throw new TypeError('forgetSessions: each session id must be a non-empty string without leading/trailing whitespace');
+    }
+    if (!ids.includes(raw)) ids.push(raw);
+  }
+  return ids;
+}
+
+function cleanupVaultDatabase(dbPath, idSet) {
+  if (!existsSync(dbPath)) {
+    return { database_exists: false, sessions_removed: 0, docs_removed: 0, chunks_removed: 0, vacuumed: false, integrity: null, checkpoint_busy: 0 };
+  }
+  const db = new DatabaseSync(dbPath);
+  const report = { database_exists: true, sessions_removed: 0, docs_removed: 0, chunks_removed: 0, vacuumed: false, integrity: null, checkpoint_busy: 0 };
+  let inTransaction = false;
+  try {
+    db.exec('PRAGMA busy_timeout = 30000');
+    db.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
+    for (const sid of idSet) {
+      const chunkCount = db.prepare('SELECT COUNT(*) AS n FROM chunks WHERE doc_id IN (SELECT id FROM docs WHERE session_id = ?)').get(sid);
+      const docCount = db.prepare('SELECT COUNT(*) AS n FROM docs WHERE session_id = ?').get(sid);
+      const sessionCount = db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE id = ?').get(sid);
+      db.prepare('DELETE FROM chunks WHERE doc_id IN (SELECT id FROM docs WHERE session_id = ?)').run(sid);
+      db.prepare('DELETE FROM docs WHERE session_id = ?').run(sid);
+      db.prepare('DELETE FROM sessions WHERE id = ?').run(sid);
+      report.chunks_removed += Number(chunkCount?.n ?? 0);
+      report.docs_removed += Number(docCount?.n ?? 0);
+      report.sessions_removed += Number(sessionCount?.n ?? 0);
+    }
+    db.exec('COMMIT');
+    inTransaction = false;
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {}
+    db.exec('VACUUM');
+    const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    const busy = Number(checkpoint?.busy ?? 0);
+    report.checkpoint_busy = busy;
+    if (busy !== 0) {
+      throw new Error('SQLite WAL checkpoint is busy (' + busy + '); deleted rows were committed but old pages may remain in WAL; retry when idle');
+    }
+    const integrityRow = db.prepare('PRAGMA integrity_check').get();
+    const integrity = String(integrityRow ? Object.values(integrityRow)[0] : '');
+    if (integrity !== 'ok') throw new Error('SQLite integrity_check failed: ' + integrity);
+    report.vacuumed = true;
+    report.integrity = integrity;
+    return report;
+  } catch (err) {
+    if (inTransaction) { try { db.exec('ROLLBACK'); } catch {} }
+    throw err;
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
+/**
+ * 稳定清理 API：按 DSH 会话 ID 精确清理要求记忆保存的全部副本。
+ *
+ * - ledger：重写 <ledgerDir>/requirements.jsonl，只移除 sessionId 命中的记录，其他会话逐行保留；
+ *   损坏/半写行先隔离备份为 requirements.corrupt-*.jsonl。
+ * - recovery state：移除待压缩恢复标记。
+ * - vault：删除 SQLite 中对应 sessions/docs/chunks 行，checkpoint + VACUUM + integrity_check。
+ * - 同进程内已加载的本插件实例：同步从内存 ledger/state/injections 移除（其他会话保留）。
+ * 任一步失败都会抛出 Error（err.report 带各步骤结果），不会静默成功。
+ *
+ * @param {string[]} sessionIds 要清理的 DSH 会话 ID
+ * @param {{ config?: object }} [options] 与 apply() 相同形状的配置（workspaceRoot/ledgerDir/dbPath/...）
+ * @returns {Promise<{ok:true, sessions:string[], ledger:object, recovery:object, vault:object, warnings:string[]}>}
+ */
+export async function forgetSessions(sessionIds, options = {}) {
+  const ids = normalizeSessionIds(sessionIds);
+  const idSet = new Set(ids);
+  const cfg = cfgWith(options?.config ?? lastAppliedConfig ?? {});
+  const report = { ok: true, sessions: ids, ledger: null, recovery: null, vault: null, warnings: [] };
+  if (ids.length === 0) {
+    report.ledger = { existed: false, removed: 0, kept: 0, corrupt: 0, backup: null, rewritten: false };
+    report.recovery = { existed: false, removed: 0, rewritten: false };
+    report.vault = { database_exists: existsSync(cfg.dbPath), sessions_removed: 0, docs_removed: 0, chunks_removed: 0, vacuumed: false, integrity: null, checkpoint_busy: 0 };
+    return report;
+  }
+  const failures = [];
+  try {
+    report.ledger = cleanupLedgerForSessions(cfg.ledgerDir, idSet);
+  } catch (err) {
+    report.ledger = { error: String(err?.message ?? err) };
+    failures.push('ledger: ' + String(err?.message ?? err));
+  }
+  try {
+    report.recovery = removeRecoveryStateForSessions(cfg.ledgerDir, idSet);
+  } catch (err) {
+    report.recovery = { error: String(err?.message ?? err) };
+    failures.push('recovery: ' + String(err?.message ?? err));
+  }
+  try {
+    report.vault = cleanupVaultDatabase(cfg.dbPath, idSet);
+  } catch (err) {
+    report.vault = { error: String(err?.message ?? err) };
+    failures.push('vault: ' + String(err?.message ?? err));
+  }
+  for (const handler of [...instanceRegistry()]) {
+    try {
+      handler(idSet);
+    } catch (err) {
+      failures.push('memory: ' + String(err?.message ?? err));
+    }
+  }
+  if (failures.length > 0) {
+    const error = new Error('forgetSessions failed: ' + failures.join('; '));
+    error.code = 'forget-failed';
+    error.report = report;
+    throw error;
+  }
+  return report;
 }
 
 function modelText(message) {
@@ -130,6 +414,7 @@ async function readBody(request, max = 64 * 1024) {
 }
 
 export function apply(ctx, rawConfig = {}) {
+  lastAppliedConfig = rawConfig && typeof rawConfig === 'object' ? { ...rawConfig } : {};
   const cfg = cfgWith(rawConfig);
   mkdirSync(cfg.ledgerDir, { recursive: true });
   const ledgerPath = join(cfg.ledgerDir, 'requirements.jsonl');
@@ -155,16 +440,23 @@ export function apply(ctx, rawConfig = {}) {
     ledger.get(stored.sessionId).push(stored);
     ledger.get(stored.sessionId).sort((a, b) => a.seq - b.seq);
     revisions.set(stored.sessionId, (revisions.get(stored.sessionId) || 0) + 1);
-    if (persist) appendFileSync(ledgerPath, JSON.stringify(stored) + '\n', 'utf8');
+    if (persist) appendLedgerLine(ledgerPath, JSON.stringify(stored));
     return true;
   }
 
   // (a) 先读取插件自己捕获过的真实事件（热重载/重启后不丢）。
   if (existsSync(ledgerPath)) {
     try {
-      for (const line of readFileSync(ledgerPath, 'utf8').split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        try { addRecord(JSON.parse(line), false); } catch {}
+      const info = inspectLedgerFile(ledgerPath);
+      for (const entry of info.records) addRecord(entry.record, false);
+      if (info.corrupt.length > 0) {
+        const backup = quarantineCorruptLines(cfg.ledgerDir, info.corrupt);
+        const valid = info.records.map((entry) => entry.line);
+        writeTextAtomicSync(ledgerPath, valid.length > 0 ? valid.join('\n') + '\n' : '');
+        warnings.push('ledger-corrupt: isolated ' + info.corrupt.length + ' corrupt line(s) to ' + basename(backup));
+        ctx.logger?.warn?.('[dsh-requirement-memory] isolated %d corrupt ledger line(s) to %s', info.corrupt.length, backup);
+      } else if (!info.endedWithNewline && info.records.length > 0) {
+        writeTextAtomicSync(ledgerPath, info.records.map((entry) => entry.line).join('\n') + '\n');
       }
     } catch (err) { warnings.push('ledger-read: ' + String(err?.message ?? err)); }
   }
@@ -186,9 +478,43 @@ export function apply(ctx, rawConfig = {}) {
 
   function requirementsOf(sessionId) { return ledger.get(sessionId) || []; }
 
+  // (c) 恢复上次进程观察到但尚未在模型步骤注入的压缩检查点；单条要求会话重启后也不丢。
+  const persistedRecovery = loadRecoveryStateFile(cfg.ledgerDir, warnings);
+  for (const [sessionId, saved] of Object.entries(persistedRecovery)) {
+    const st = stateOf(sessionId);
+    st.pendingCompaction = true;
+    st.lastCompactionType = saved.lastCompactionType || '';
+  }
+
+  function persistRecoveryState() {
+    try {
+      saveRecoveryStateFile(cfg.ledgerDir, state);
+    } catch (err) {
+      warnings.push('recovery-state-write: ' + String(err?.message ?? err));
+      ctx.logger?.warn?.('[dsh-requirement-memory] recovery state persist failed: %s', String(err?.message ?? err));
+    }
+  }
+
+  // 同进程内 forgetSessions() 调用时同步移除内存副本；其他会话原样保留。
+  const forgetInMemory = (idSet) => {
+    for (const sessionId of idSet) {
+      ledger.delete(sessionId);
+      state.delete(sessionId);
+      revisions.delete(sessionId);
+    }
+    seen.clear();
+    for (const [sessionId, recs] of ledger.entries()) for (const rec of recs) seen.add(sessionId + ':' + rec.seq);
+    for (let i = injections.length - 1; i >= 0; i -= 1) {
+      if (idSet.has(injections[i].sessionId)) injections.splice(i, 1);
+    }
+  };
+  const cleanupRegistry = instanceRegistry();
+  cleanupRegistry.add(forgetInMemory);
+  ctx.effect(() => () => { cleanupRegistry.delete(forgetInMemory); }, 'dsh-requirement-memory: cleanup registry');
+
   function runEngine(args, { timeoutMs = 120000 } = {}) {
     return new Promise((resolve, reject) => {
-      const env = { ...process.env, PYTHONIOENCODING: 'utf-8', HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_SYMLINKS_WARNING: '1', TOKENIZERS_PARALLELISM: 'false', PYTHONPATH: cfg.depsDir + (process.env.PYTHONPATH ? ';' + process.env.PYTHONPATH : ''), WB_VAULT_DEPS: cfg.depsDir, WB_VAULT_DB: cfg.dbPath, WB_VAULT_DATA_DIR: dirname(cfg.dbPath), WB_VAULT_MODELS: cfg.modelsDir };
+      const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8', HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_SYMLINKS_WARNING: '1', TOKENIZERS_PARALLELISM: 'false', PYTHONPATH: cfg.depsDir + (process.env.PYTHONPATH ? delimiter + process.env.PYTHONPATH : ''), WB_VAULT_DEPS: cfg.depsDir, WB_VAULT_DB: cfg.dbPath, WB_VAULT_DATA_DIR: dirname(cfg.dbPath), WB_VAULT_MODELS: cfg.modelsDir };
       const child = spawn(cfg.pythonPath, [cfg.enginePath, ...args], { cwd: cfg.workspaceRoot, env, windowsHide: true });
       let stdout = '', stderr = '', settled = false;
       const timer = setTimeout(() => { if (!settled) { settled = true; try { child.kill(); } catch {} reject(new Error('本地要求检索引擎超时（' + Math.round(timeoutMs / 1000) + ' 秒）')); } }, timeoutMs);
@@ -230,10 +556,11 @@ export function apply(ctx, rawConfig = {}) {
       try {
         // Incremental local index keeps newly committed messages searchable; no generative model is called.
         await runEngine(['index', '--json']);
-        const searchArgs = ['search', query, '--mode', mode, '--role', role, '--limit', String(scope === 'history' ? Math.min(24, limit + 8) : limit), '--json'];
+        const searchArgs = ['search', query, '--mode', mode, '--role', role, '--limit', String(limit), '--json'];
         if (scope === 'session') searchArgs.push('--session', sid);
+        // history 在引擎排序/截断前排除当前会话，避免当前会话命中占满 top-K 后误报无结果。
+        if (scope === 'history') searchArgs.push('--exclude-session', sid);
         const res = await runEngine(searchArgs);
-        if (scope === 'history') { res.results = (res.results || []).filter((r) => r.session_id !== sid).slice(0, limit); res.count = res.results.length; }
         if (!res.results?.length) {
           return 'requirement_search: 没有命中「' + query + '」（scope=' + scope + '，kind=' + role + '）。这不等于用户没说过；可换一个主题词，或用 requirement_list 核对当前会话原话。不要假装查过。';
         }
@@ -283,6 +610,7 @@ export function apply(ctx, rawConfig = {}) {
         const st = stateOf(sid);
         st.pendingCompaction = true;
         st.lastCompactionType = type;
+        persistRecoveryState();
         ctx.logger?.info?.('[dsh-requirement-memory] compaction observed session=%s event=%s; original requirements will be restored at next model step', sid, type);
       }
     } catch (err) {
@@ -317,6 +645,7 @@ export function apply(ctx, rawConfig = {}) {
       const text = buildRequirementReminder(recs, { reason: compact ? '检测到上下文压缩事件，自动恢复你的全部原始要求。' : '要求记忆插件首次接管本会话，先对照你的原始要求。', compact });
       const msg = { id: 'reqmem-' + randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-requirement-memory', form: 'notice', summary: '恢复用户原始要求 ' + recs.length + ' 条（本地、逐字）' } };
       st.injectedRevision = rev; st.injectedCount = recs.length; st.injectedAt = Date.now(); st.pendingCompaction = false; st.lastInjectedRev = rev;
+      persistRecoveryState();
       injections.push({ sessionId: sid, at: st.injectedAt, count: recs.length, chars: text.length, trigger: compact ? 'compaction' : 'first-takeover', eventType: st.lastCompactionType || '' });
       if (injections.length > 30) injections.splice(0, injections.length - 30);
       ctx.logger?.info?.('[dsh-requirement-memory] restored %d original requirement(s), %d chars, session=%s trigger=%s', recs.length, text.length, sid, compact ? 'compaction' : 'first-takeover');

@@ -1,7 +1,7 @@
 {
   "name": "dsh-requirement-memory",
-  "version": "0.4.0",
-  "description": "DSH 原生要求记忆 v0.4.0：适配 DSH 0.4；逐字捕获真实用户要求，压缩后自动回灌，支持跨会话本地 BGE+BM25 原文检索与 better-sidebar 原生侧栏。",
+  "version": "0.4.1",
+  "description": "DSH 原生要求记忆 v0.4.1：适配 DSH 0.4；逐字捕获真实用户要求，持久化压缩后回灌，修复历史检索假阴性与账本损坏，支持 BGE+BM25 原文检索和 purge 后的精确隐私清理。",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
@@ -10,10 +10,12 @@
     "./client": "./client.js",
     "./icon": "./icon.svg",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./purge-hook": "./purge-hook.mjs"
   },
   "files": [
     "index.js",
+    "purge-hook.mjs",
     "client.js",
     "cordis.patch.yml",
     "icon.svg",

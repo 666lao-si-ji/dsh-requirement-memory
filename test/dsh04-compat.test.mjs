@@ -10,7 +10,7 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 
 test('DSH 0.4 compatibility: manifest, runtime version, and packaged local engine agree', () => {
   assert.equal(pkg.name, 'dsh-requirement-memory');
-  assert.equal(pkg.version, '0.4.0');
+  assert.equal(pkg.version, '0.4.1');
   assert.equal(version, pkg.version);
   assert.equal(pkg.engines.dsh, '>=0.4.0-rc.2 <0.5.0');
   assert.equal(pkg.engines.node, '>=24.22.3');
